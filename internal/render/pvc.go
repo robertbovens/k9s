@@ -7,38 +7,56 @@ import (
 	"fmt"
 
 	"github.com/derailed/k9s/internal/client"
+	"github.com/derailed/k9s/internal/model1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 )
+
+var defaultPVCHeader = model1.Header{
+	model1.HeaderColumn{Name: colNamespace},
+	model1.HeaderColumn{Name: colName},
+	model1.HeaderColumn{Name: colStatus},
+	model1.HeaderColumn{Name: "VOLUME"},
+	model1.HeaderColumn{Name: "CAPACITY", Attrs: model1.Attrs{Capacity: true}},
+	model1.HeaderColumn{Name: "ACCESS MODES"},
+	model1.HeaderColumn{Name: "STORAGECLASS"},
+	model1.HeaderColumn{Name: colLabels, Attrs: model1.Attrs{Wide: true}},
+	model1.HeaderColumn{Name: colValid, Attrs: model1.Attrs{Wide: true}},
+	model1.HeaderColumn{Name: colAge, Attrs: model1.Attrs{Time: true}},
+}
 
 // PersistentVolumeClaim renders a K8s PersistentVolumeClaim to screen.
 type PersistentVolumeClaim struct {
 	Base
 }
 
-// Header returns a header rbw.
-func (PersistentVolumeClaim) Header(ns string) Header {
-	return Header{
-		HeaderColumn{Name: "NAMESPACE"},
-		HeaderColumn{Name: "NAME"},
-		HeaderColumn{Name: "STATUS"},
-		HeaderColumn{Name: "VOLUME"},
-		HeaderColumn{Name: "CAPACITY", Capacity: true},
-		HeaderColumn{Name: "ACCESS MODES"},
-		HeaderColumn{Name: "STORAGECLASS"},
-		HeaderColumn{Name: "LABELS", Wide: true},
-		HeaderColumn{Name: "VALID", Wide: true},
-		HeaderColumn{Name: "AGE", Time: true},
-	}
+// Header returns a header row.
+func (p PersistentVolumeClaim) Header(_ string) model1.Header {
+	return p.doHeader(defaultPVCHeader)
 }
 
 // Render renders a K8s resource to screen.
-func (p PersistentVolumeClaim) Render(o interface{}, ns string, r *Row) error {
+func (p PersistentVolumeClaim) Render(o any, _ string, row *model1.Row) error {
 	raw, ok := o.(*unstructured.Unstructured)
 	if !ok {
-		return fmt.Errorf("expected PersistentVolumeClaim, but got %T", o)
+		return fmt.Errorf("expected Unstructured, but got %T", o)
 	}
+
+	if err := p.defaultRow(raw, row); err != nil {
+		return err
+	}
+	if p.specs.isEmpty() {
+		return nil
+	}
+
+	cols, err := p.specs.realize(raw, defaultPVCHeader, row)
+	cols.hydrateRow(row)
+
+	return err
+}
+
+func (p PersistentVolumeClaim) defaultRow(raw *unstructured.Unstructured, r *model1.Row) error {
 	var pvc v1.PersistentVolumeClaim
 	err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, &pvc)
 	if err != nil {
@@ -46,7 +64,7 @@ func (p PersistentVolumeClaim) Render(o interface{}, ns string, r *Row) error {
 	}
 
 	phase := pvc.Status.Phase
-	if pvc.ObjectMeta.DeletionTimestamp != nil {
+	if pvc.DeletionTimestamp != nil {
 		phase = "Terminating"
 	}
 
@@ -64,8 +82,8 @@ func (p PersistentVolumeClaim) Render(o interface{}, ns string, r *Row) error {
 		}
 	}
 
-	r.ID = client.MetaFQN(pvc.ObjectMeta)
-	r.Fields = Fields{
+	r.ID = client.MetaFQN(&pvc.ObjectMeta)
+	r.Fields = model1.Fields{
 		pvc.Namespace,
 		pvc.Name,
 		string(phase),
@@ -77,6 +95,7 @@ func (p PersistentVolumeClaim) Render(o interface{}, ns string, r *Row) error {
 		AsStatus(p.diagnose(string(phase))),
 		ToAge(pvc.GetCreationTimestamp()),
 	}
+	stashAge(r, pvc.GetCreationTimestamp())
 
 	return nil
 }

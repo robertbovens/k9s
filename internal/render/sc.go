@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/derailed/k9s/internal/client"
+	"github.com/derailed/k9s/internal/model1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -14,40 +15,55 @@ import (
 	"k8s.io/kubectl/pkg/util/storage"
 )
 
+var defaultSCHeader = model1.Header{
+	model1.HeaderColumn{Name: colName},
+	model1.HeaderColumn{Name: "PROVISIONER"},
+	model1.HeaderColumn{Name: "RECLAIMPOLICY"},
+	model1.HeaderColumn{Name: "VOLUMEBINDINGMODE"},
+	model1.HeaderColumn{Name: "ALLOWVOLUMEEXPANSION"},
+	model1.HeaderColumn{Name: colLabels, Attrs: model1.Attrs{Wide: true}},
+	model1.HeaderColumn{Name: colValid, Attrs: model1.Attrs{Wide: true}},
+	model1.HeaderColumn{Name: colAge, Attrs: model1.Attrs{Time: true}},
+}
+
 // StorageClass renders a K8s StorageClass to screen.
 type StorageClass struct {
 	Base
 }
 
 // Header returns a header row.
-func (StorageClass) Header(ns string) Header {
-	return Header{
-		HeaderColumn{Name: "NAME"},
-		HeaderColumn{Name: "PROVISIONER"},
-		HeaderColumn{Name: "RECLAIMPOLICY"},
-		HeaderColumn{Name: "VOLUMEBINDINGMODE"},
-		HeaderColumn{Name: "ALLOWVOLUMEEXPANSION"},
-		HeaderColumn{Name: "LABELS", Wide: true},
-		HeaderColumn{Name: "VALID", Wide: true},
-		HeaderColumn{Name: "AGE", Time: true},
-	}
+func (s StorageClass) Header(_ string) model1.Header {
+	return s.doHeader(defaultSCHeader)
 }
 
 // Render renders a K8s resource to screen.
-func (s StorageClass) Render(o interface{}, ns string, r *Row) error {
+func (s StorageClass) Render(o any, _ string, row *model1.Row) error {
 	raw, ok := o.(*unstructured.Unstructured)
 	if !ok {
-		return fmt.Errorf("expected StorageClass, but got %T", o)
+		return fmt.Errorf("expected Unstructured, but got %T", o)
 	}
+	if err := s.defaultRow(raw, row); err != nil {
+		return err
+	}
+	if s.specs.isEmpty() {
+		return nil
+	}
+	cols, err := s.specs.realize(raw, defaultSCHeader, row)
+	cols.hydrateRow(row)
+
+	return err
+}
+
+func (s StorageClass) defaultRow(raw *unstructured.Unstructured, r *model1.Row) error {
 	var sc storagev1.StorageClass
 	err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, &sc)
 	if err != nil {
 		return err
 	}
 
-	r.ID = client.FQN(client.ClusterScope, sc.ObjectMeta.Name)
-	r.Fields = Fields{
-		s.nameWithDefault(sc.ObjectMeta),
+	r.ID = client.FQN(client.ClusterScope, sc.Name)
+	r.Fields = model1.Fields{
+		s.nameWithDefault(&sc.ObjectMeta),
 		sc.Provisioner,
 		strPtrToStr((*string)(sc.ReclaimPolicy)),
 		strPtrToStr((*string)(sc.VolumeBindingMode)),
@@ -56,12 +72,13 @@ func (s StorageClass) Render(o interface{}, ns string, r *Row) error {
 		"",
 		ToAge(sc.GetCreationTimestamp()),
 	}
+	stashAge(r, sc.GetCreationTimestamp())
 
 	return nil
 }
 
-func (StorageClass) nameWithDefault(meta metav1.ObjectMeta) string {
-	if storage.IsDefaultAnnotationText(meta) == "Yes" {
+func (StorageClass) nameWithDefault(meta *metav1.ObjectMeta) string {
+	if storage.IsDefaultAnnotationText(*meta) == "Yes" {
 		return meta.Name + " (default)"
 	}
 	return meta.Name

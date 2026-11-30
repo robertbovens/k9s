@@ -25,17 +25,17 @@ func NewVulnerabilityExtender(r ResourceViewer) ResourceViewer {
 	return &v
 }
 
-func (v *VulnerabilityExtender) bindKeys(aa ui.KeyActions) {
-	if v.App().Config.K9s.EnableImageScan {
-		aa.Add(ui.KeyActions{
+func (v *VulnerabilityExtender) bindKeys(aa *ui.KeyActions) {
+	if v.App().Config.K9s.ImageScans.Enable {
+		aa.Bulk(ui.KeyMap{
 			ui.KeyV:      ui.NewKeyAction("Show Vulnerabilities", v.showVulCmd, true),
 			ui.KeyShiftV: ui.NewKeyAction("Sort Vulnerabilities", v.GetTable().SortColCmd("VS", true), false),
 		})
 	}
 }
 
-func (v *VulnerabilityExtender) showVulCmd(evt *tcell.EventKey) *tcell.EventKey {
-	isv := NewImageScan(client.NewGVR("scans"))
+func (v *VulnerabilityExtender) showVulCmd(*tcell.EventKey) *tcell.EventKey {
+	isv := NewImageScan(client.ScnGVR)
 	isv.SetContextFn(v.selContext)
 	if err := v.App().inject(isv, false); err != nil {
 		v.App().Flash().Err(err)

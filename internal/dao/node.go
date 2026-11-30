@@ -8,11 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 
 	"github.com/derailed/k9s/internal"
 	"github.com/derailed/k9s/internal/client"
 	"github.com/derailed/k9s/internal/render"
-	"github.com/rs/zerolog/log"
+	"github.com/derailed/k9s/internal/slogs"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -37,16 +38,23 @@ type Node struct {
 }
 
 // ToggleCordon toggles cordon/uncordon a node.
-func (n *Node) ToggleCordon(path string, cordon bool) error {
-	log.Debug().Msgf("CORDON %q::%t -- %q", path, cordon, n.gvr.GVK())
-	o, err := FetchNode(context.Background(), n.Factory, path)
+func (n *Node) ToggleCordon(fqn string, cordon bool) error {
+	slog.Debug("Toggle cordon on node",
+		slogs.GVR, n.GVR(),
+		slogs.FQN, fqn,
+		slogs.Bool, cordon,
+	)
+	o, err := FetchNode(context.Background(), n.Factory, fqn)
 	if err != nil {
 		return err
 	}
 
 	h, err := drain.NewCordonHelperFromRuntimeObject(o, scheme.Scheme, n.gvr.GVK())
 	if err != nil {
-		log.Debug().Msgf("BOOM %v", err)
+		slog.Debug("Fail to toggle cordon on node",
+			slogs.FQN, fqn,
+			slogs.Error, err,
+		)
 		return err
 	}
 
@@ -56,7 +64,7 @@ func (n *Node) ToggleCordon(path string, cordon bool) error {
 		}
 		return fmt.Errorf("node is already uncordoned")
 	}
-	dial, err := n.GetFactory().Client().Dial()
+	dial, err := n.getFactory().Client().Dial()
 	if err != nil {
 		return err
 	}
@@ -79,6 +87,7 @@ func (o DrainOptions) toDrainHelper(k kubernetes.Interface, w io.Writer) drain.H
 		Timeout:             o.Timeout,
 		DeleteEmptyDirData:  o.DeleteEmptyDirData,
 		IgnoreAllDaemonSets: o.IgnoreAllDaemonSets,
+		DisableEviction:     o.DisableEviction,
 		Out:                 w,
 		ErrOut:              w,
 		Force:               o.Force,
@@ -93,12 +102,12 @@ func (n *Node) Drain(path string, opts DrainOptions, w io.Writer) error {
 	}
 
 	if !cordoned {
-		if err = n.ToggleCordon(path, true); err != nil {
-			return err
+		if e := n.ToggleCordon(path, true); e != nil {
+			return e
 		}
 	}
 
-	dial, err := n.GetFactory().Client().Dial()
+	dial, err := n.getFactory().Client().Dial()
 	if err != nil {
 		return err
 	}
@@ -106,7 +115,7 @@ func (n *Node) Drain(path string, opts DrainOptions, w io.Writer) error {
 	dd, errs := h.GetPodsForDeletion(path)
 	if len(errs) != 0 {
 		for _, e := range errs {
-			if _, err := h.ErrOut.Write([]byte(e.Error() + "\n")); err != nil {
+			if _, err := fmt.Fprintf(h.ErrOut, "[%s] %s\n", path, e.Error()); err != nil {
 				return err
 			}
 		}
@@ -116,7 +125,7 @@ func (n *Node) Drain(path string, opts DrainOptions, w io.Writer) error {
 	if err := h.DeleteOrEvictPods(dd.Pods()); err != nil {
 		return err
 	}
-	fmt.Fprintf(h.Out, "Node %s drained!", path)
+	_, _ = fmt.Fprintf(h.Out, "Node %s drained!", path)
 
 	return nil
 }
@@ -139,11 +148,18 @@ func (n *Node) Get(ctx context.Context, path string) (runtime.Object, error) {
 	}
 
 	var nmx *mv1beta1.NodeMetrics
-	if withMx, ok := ctx.Value(internal.KeyWithMetrics).(bool); withMx || !ok {
+	if withMx, ok := ctx.Value(internal.KeyWithMetrics).(bool); ok && withMx {
 		nmx, _ = client.DialMetrics(n.Client()).FetchNodeMetrics(ctx, path)
 	}
 
-	return &render.NodeWithMetrics{Raw: raw, MX: nmx}, nil
+	podCount := -1
+	if shouldCountPods, _ := ctx.Value(internal.KeyPodCounting).(bool); shouldCountPods {
+		if counts, err := n.podCounts(); err == nil {
+			podCount = counts[path]
+		}
+	}
+
+	return &render.NodeWithMetrics{Raw: raw, MX: nmx, PodCount: podCount}, nil
 }
 
 // List returns a collection of node resources.
@@ -159,7 +175,13 @@ func (n *Node) List(ctx context.Context, ns string) ([]runtime.Object, error) {
 	}
 
 	shouldCountPods, _ := ctx.Value(internal.KeyPodCounting).(bool)
-
+	var podCounts map[string]int
+	if shouldCountPods {
+		podCounts, err = n.podCounts()
+		if err != nil {
+			slog.Error("Unable to get pods count", slogs.Error, err)
+		}
+	}
 	res := make([]runtime.Object, 0, len(oo))
 	for _, o := range oo {
 		u, ok := o.(*unstructured.Unstructured)
@@ -171,10 +193,7 @@ func (n *Node) List(ctx context.Context, ns string) ([]runtime.Object, error) {
 		_, name := client.Namespaced(fqn)
 		podCount := -1
 		if shouldCountPods {
-			podCount, err = n.CountPods(name)
-			if err != nil {
-				log.Error().Err(err).Msgf("unable to get pods count for %s", name)
-			}
+			podCount = podCounts[name]
 		}
 		res = append(res, &render.NodeWithMetrics{
 			Raw:      u,
@@ -186,50 +205,29 @@ func (n *Node) List(ctx context.Context, ns string) ([]runtime.Object, error) {
 	return res, nil
 }
 
-// CountPods counts the pods scheduled on a given node.
-func (n *Node) CountPods(nodeName string) (int, error) {
-	var count int
-	oo, err := n.GetFactory().List("v1/pods", client.AllNamespaces, false, labels.Everything())
-	if err != nil {
-		return 0, err
-	}
-
-	for _, o := range oo {
-		u, ok := o.(*unstructured.Unstructured)
-		if !ok {
-			return count, fmt.Errorf("expecting *unstructured.Unstructured but got `%T", o)
-		}
-		spec, ok := u.Object["spec"].(map[string]interface{})
-		if !ok {
-			return count, fmt.Errorf("expecting interface map but got `%T", o)
-		}
-		if node, ok := spec["nodeName"]; ok && node == nodeName {
-			count++
-		}
-	}
-
-	return count, nil
-}
-
-// GetPods returns all pods running on given node.
-func (n *Node) GetPods(nodeName string) ([]*v1.Pod, error) {
-	oo, err := n.GetFactory().List("v1/pods", client.AllNamespaces, false, labels.Everything())
+// podCounts returns the number of pods scheduled on each node.
+func (n *Node) podCounts() (map[string]int, error) {
+	oo, err := n.getFactory().List(client.PodGVR, client.BlankNamespace, false, labels.Everything())
 	if err != nil {
 		return nil, err
 	}
 
-	pp := make([]*v1.Pod, 0, len(oo))
+	counts := make(map[string]int)
 	for _, o := range oo {
-		po := new(v1.Pod)
-		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(o.(*unstructured.Unstructured).Object, po); err != nil {
-			return nil, err
+		u, ok := o.(*unstructured.Unstructured)
+		if !ok {
+			return counts, fmt.Errorf("expecting *Unstructured but got `%T", o)
 		}
-		if po.Spec.NodeName == nodeName {
-			pp = append(pp, po)
+		spec, ok := u.Object["spec"].(map[string]any)
+		if !ok {
+			return counts, fmt.Errorf("expecting spec interface map but got `%T", o)
+		}
+		if node, ok := spec["nodeName"].(string); ok {
+			counts[node]++
 		}
 	}
 
-	return pp, nil
+	return counts, nil
 }
 
 // ensureCordoned returns whether the given node has been cordoned
@@ -246,8 +244,9 @@ func (n *Node) ensureCordoned(path string) (bool, error) {
 // Helpers...
 
 // FetchNode retrieves a node.
-func FetchNode(ctx context.Context, f Factory, path string) (*v1.Node, error) {
-	auth, err := f.Client().CanI(client.ClusterScope, "v1/nodes", []string{"get"})
+func FetchNode(_ context.Context, f Factory, path string) (*v1.Node, error) {
+	_, n := client.Namespaced(path)
+	auth, err := f.Client().CanI(client.ClusterScope, client.NodeGVR, n, client.GetAccess)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +254,7 @@ func FetchNode(ctx context.Context, f Factory, path string) (*v1.Node, error) {
 		return nil, fmt.Errorf("user is not authorized to list nodes")
 	}
 
-	o, err := f.Get("v1/nodes", client.FQN(client.ClusterScope, path), false, labels.Everything())
+	o, err := f.Get(client.NodeGVR, client.FQN(client.ClusterScope, path), true, labels.Everything())
 	if err != nil {
 		return nil, err
 	}
@@ -270,8 +269,8 @@ func FetchNode(ctx context.Context, f Factory, path string) (*v1.Node, error) {
 }
 
 // FetchNodes retrieves all nodes.
-func FetchNodes(ctx context.Context, f Factory, labelsSel string) (*v1.NodeList, error) {
-	auth, err := f.Client().CanI(client.ClusterScope, "v1/nodes", []string{client.ListVerb})
+func FetchNodes(_ context.Context, f Factory, _ string) (*v1.NodeList, error) {
+	auth, err := f.Client().CanI(client.ClusterScope, client.NodeGVR, "", client.ListAccess)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +278,7 @@ func FetchNodes(ctx context.Context, f Factory, labelsSel string) (*v1.NodeList,
 		return nil, fmt.Errorf("user is not authorized to list nodes")
 	}
 
-	oo, err := f.List("v1/nodes", "", false, labels.Everything())
+	oo, err := f.List(client.NodeGVR, "", false, labels.Everything())
 	if err != nil {
 		return nil, err
 	}

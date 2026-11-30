@@ -6,7 +6,7 @@ package model
 import (
 	"strings"
 
-	"github.com/derailed/k9s/internal/dao"
+	"github.com/derailed/k9s/internal"
 	"github.com/sahilm/fuzzy"
 )
 
@@ -82,7 +82,6 @@ func (t *Text) RemoveListener(listener TextListener) {
 			break
 		}
 	}
-
 	if victim >= 0 {
 		t.listeners = append(t.listeners[:victim], t.listeners[victim+1:]...)
 	}
@@ -111,8 +110,8 @@ func (t *Text) filter(q string, lines []string) fuzzy.Matches {
 	if q == "" {
 		return nil
 	}
-	if dao.IsFuzzySelector(q) {
-		return t.fuzzyFilter(strings.TrimSpace(q[2:]), lines)
+	if f, ok := internal.IsFuzzySelector(q); ok {
+		return t.fuzzyFilter(strings.TrimSpace(f), lines)
 	}
 	return rxFilter(q, lines)
 }

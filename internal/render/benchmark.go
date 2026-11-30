@@ -12,8 +12,10 @@ import (
 	"strings"
 
 	"github.com/derailed/k9s/internal/client"
+	"github.com/derailed/k9s/internal/model1"
 	"github.com/derailed/tcell/v2"
 	"github.com/derailed/tview"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
@@ -22,7 +24,7 @@ var (
 	totalRx = regexp.MustCompile(`Total:\s+([0-9.]+)\ssecs`)
 	reqRx   = regexp.MustCompile(`Requests/sec:\s+([0-9.]+)`)
 	okRx    = regexp.MustCompile(`\[2\d{2}\]\s+(\d+)\s+responses`)
-	errRx   = regexp.MustCompile(`\[[4-5]\d{2}\]\s+(\d+)\s+responses`)
+	errRx   = regexp.MustCompile(`\[[45]\d{2}\]\s+(\d+)\s+responses`)
 	toastRx = regexp.MustCompile(`Error distribution`)
 )
 
@@ -32,33 +34,34 @@ type Benchmark struct {
 }
 
 // ColorerFunc colors a resource row.
-func (b Benchmark) ColorerFunc() ColorerFunc {
-	return func(ns string, h Header, re RowEvent) tcell.Color {
-		if !Happy(ns, h, re.Row) {
-			return ErrColor
+func (Benchmark) ColorerFunc() model1.ColorerFunc {
+	return func(ns string, h model1.Header, re *model1.RowEvent) tcell.Color {
+		if !model1.IsValid(ns, h, re.Row) {
+			return model1.ErrColor
 		}
+
 		return tcell.ColorPaleGreen
 	}
 }
 
 // Header returns a header row.
-func (Benchmark) Header(ns string) Header {
-	return Header{
-		HeaderColumn{Name: "NAMESPACE"},
-		HeaderColumn{Name: "NAME"},
-		HeaderColumn{Name: "STATUS"},
-		HeaderColumn{Name: "TIME"},
-		HeaderColumn{Name: "REQ/S", Align: tview.AlignRight},
-		HeaderColumn{Name: "2XX", Align: tview.AlignRight},
-		HeaderColumn{Name: "4XX/5XX", Align: tview.AlignRight},
-		HeaderColumn{Name: "REPORT"},
-		HeaderColumn{Name: "VALID", Wide: true},
-		HeaderColumn{Name: "AGE", Time: true},
+func (Benchmark) Header(string) model1.Header {
+	return model1.Header{
+		model1.HeaderColumn{Name: colNamespace},
+		model1.HeaderColumn{Name: colName},
+		model1.HeaderColumn{Name: colStatus},
+		model1.HeaderColumn{Name: "TIME"},
+		model1.HeaderColumn{Name: "REQ/S", Attrs: model1.Attrs{Align: tview.AlignRight}},
+		model1.HeaderColumn{Name: "2XX", Attrs: model1.Attrs{Align: tview.AlignRight}},
+		model1.HeaderColumn{Name: "4XX/5XX", Attrs: model1.Attrs{Align: tview.AlignRight}},
+		model1.HeaderColumn{Name: "REPORT"},
+		model1.HeaderColumn{Name: colValid, Attrs: model1.Attrs{Wide: true}},
+		model1.HeaderColumn{Name: colAge, Attrs: model1.Attrs{Time: true}},
 	}
 }
 
 // Render renders a K8s resource to screen.
-func (b Benchmark) Render(o interface{}, ns string, r *Row) error {
+func (b Benchmark) Render(o any, ns string, r *model1.Row) error {
 	bench, ok := o.(BenchInfo)
 	if !ok {
 		return fmt.Errorf("no benchmarks available %T", o)
@@ -70,18 +73,19 @@ func (b Benchmark) Render(o interface{}, ns string, r *Row) error {
 	}
 
 	r.ID = bench.Path
-	r.Fields = make(Fields, len(b.Header(ns)))
+	r.Fields = make(model1.Fields, len(b.Header(ns)))
 	if err := b.initRow(r.Fields, bench.File); err != nil {
 		return err
 	}
 	b.augmentRow(r.Fields, data)
 	r.Fields[8] = AsStatus(b.diagnose(ns, r.Fields))
+	r.Age = bench.File.ModTime()
 
 	return nil
 }
 
 // Happy returns true if resource is happy, false otherwise.
-func (Benchmark) diagnose(ns string, ff Fields) error {
+func (Benchmark) diagnose(ns string, ff model1.Fields) error {
 	statusCol := 3
 	if !client.IsAllNamespaces(ns) {
 		statusCol--
@@ -108,7 +112,7 @@ func (Benchmark) readFile(file string) (string, error) {
 	return string(data), nil
 }
 
-func (b Benchmark) initRow(row Fields, f os.FileInfo) error {
+func (Benchmark) initRow(row model1.Fields, f os.FileInfo) error {
 	tokens := strings.Split(f.Name(), "_")
 	if len(tokens) < 2 {
 		return fmt.Errorf("invalid file name %s", f.Name())
@@ -116,13 +120,13 @@ func (b Benchmark) initRow(row Fields, f os.FileInfo) error {
 	row[0] = tokens[0]
 	row[1] = tokens[1]
 	row[7] = f.Name()
-	row[9] = timeToAge(f.ModTime())
+	row[9] = ToAge(metav1.Time{Time: f.ModTime()})
 
 	return nil
 }
 
-func (b Benchmark) augmentRow(fields Fields, data string) {
-	if len(data) == 0 {
+func (b Benchmark) augmentRow(fields model1.Fields, data string) {
+	if data == "" {
 		return
 	}
 
@@ -161,7 +165,7 @@ func (Benchmark) countReq(rr [][]string) string {
 
 	var sum int
 	for _, m := range rr {
-		if m, err := strconv.Atoi(string(m[1])); err == nil {
+		if m, err := strconv.Atoi(m[1]); err == nil {
 			sum += m
 		}
 	}

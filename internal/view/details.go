@@ -12,9 +12,11 @@ import (
 	"github.com/derailed/k9s/internal/config"
 	"github.com/derailed/k9s/internal/model"
 	"github.com/derailed/k9s/internal/ui"
+	"github.com/derailed/k9s/internal/view/cmd"
 	"github.com/derailed/tcell/v2"
 	"github.com/derailed/tview"
 	"github.com/sahilm/fuzzy"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 const (
@@ -28,7 +30,7 @@ type Details struct {
 	*tview.Flex
 
 	text                      *tview.TextView
-	actions                   ui.KeyActions
+	actions                   *ui.KeyActions
 	app                       *App
 	title, subject            string
 	cmdBuff                   *model.FishBuff
@@ -47,7 +49,7 @@ func NewDetails(app *App, title, subject, contentType string, searchable bool) *
 		app:         app,
 		title:       title,
 		subject:     subject,
-		actions:     make(ui.KeyActions),
+		actions:     ui.NewKeyActions(),
 		cmdBuff:     model.NewFishBuff('/', model.FilterBuffer),
 		model:       model.NewText(),
 		searchable:  searchable,
@@ -57,6 +59,10 @@ func NewDetails(app *App, title, subject, contentType string, searchable bool) *
 
 	return &d
 }
+
+func (*Details) SetCommand(*cmd.Interpreter)            {}
+func (*Details) SetFilter(string, bool)                 {}
+func (*Details) SetLabelSelector(labels.Selector, bool) {}
 
 // Init initializes the viewer.
 func (d *Details) Init(_ context.Context) error {
@@ -73,6 +79,7 @@ func (d *Details) Init(_ context.Context) error {
 
 	d.app.Styles.AddListener(d)
 	d.StylesChanged(d.app.Styles)
+	d.setFullScreen(d.app.Config.K9s.UI.DefaultsToFullScreen)
 
 	d.app.Prompt().SetModel(d.cmdBuff)
 	d.cmdBuff.AddListener(d)
@@ -114,7 +121,7 @@ func (d *Details) TextFiltered(lines []string, matches fuzzy.Matches) {
 }
 
 // BufferChanged indicates the buffer was changed.
-func (d *Details) BufferChanged(_, _ string) {}
+func (*Details) BufferChanged(_, _ string) {}
 
 // BufferCompleted indicates input was accepted.
 func (d *Details) BufferCompleted(text, _ string) {
@@ -128,9 +135,10 @@ func (d *Details) BufferActive(state bool, k model.BufferKind) {
 }
 
 func (d *Details) bindKeys() {
-	d.actions.Set(ui.KeyActions{
+	d.actions.Bulk(ui.KeyMap{
 		tcell.KeyEnter:  ui.NewSharedKeyAction("Filter", d.filterCmd, false),
 		tcell.KeyEscape: ui.NewKeyAction("Back", d.resetCmd, false),
+		ui.KeyQ:         ui.NewKeyAction("Back", d.resetCmd, false),
 		tcell.KeyCtrlS:  ui.NewKeyAction("Save", d.saveCmd, false),
 		ui.KeyC:         ui.NewKeyAction("Copy", cpCmd(d.app.Flash(), d.text), true),
 		ui.KeyF:         ui.NewKeyAction("Toggle FullScreen", d.toggleFullScreenCmd, true),
@@ -146,7 +154,7 @@ func (d *Details) bindKeys() {
 }
 
 func (d *Details) keyboard(evt *tcell.EventKey) *tcell.EventKey {
-	if a, ok := d.actions[ui.AsKey(evt)]; ok {
+	if a, ok := d.actions.Get(ui.AsKey(evt)); ok {
 		return a.Action(evt)
 	}
 
@@ -155,15 +163,16 @@ func (d *Details) keyboard(evt *tcell.EventKey) *tcell.EventKey {
 
 // StylesChanged notifies the skin changed.
 func (d *Details) StylesChanged(s *config.Styles) {
-	d.SetBackgroundColor(d.app.Styles.BgColor())
-	d.text.SetTextColor(d.app.Styles.FgColor())
-	d.SetBorderFocusColor(d.app.Styles.Frame().Border.FocusColor.Color())
+	d.SetBackgroundColor(s.BgColor())
+	d.text.SetTextColor(s.FgColor())
+	d.SetBorderFocusColor(s.Frame().Border.FocusColor.Color())
 	d.TextChanged(d.model.Peek())
 }
 
 // Update updates the view content.
 func (d *Details) Update(buff string) *Details {
 	d.model.SetText(buff)
+
 	return d
 }
 
@@ -177,7 +186,7 @@ func (d *Details) SetSubject(s string) {
 }
 
 // Actions returns menu actions.
-func (d *Details) Actions() ui.KeyActions {
+func (d *Details) Actions() *ui.KeyActions {
 	return d.actions
 }
 
@@ -185,7 +194,7 @@ func (d *Details) Actions() ui.KeyActions {
 func (d *Details) Name() string { return d.title }
 
 // Start starts the view updater.
-func (d *Details) Start() {}
+func (*Details) Start() {}
 
 // Stop terminates the updater.
 func (d *Details) Stop() {
@@ -198,7 +207,7 @@ func (d *Details) Hints() model.MenuHints {
 }
 
 // ExtraHints returns additional hints.
-func (d *Details) ExtraHints() map[string]string {
+func (*Details) ExtraHints() map[string]string {
 	return nil
 }
 
@@ -223,16 +232,20 @@ func (d *Details) toggleFullScreenCmd(evt *tcell.EventKey) *tcell.EventKey {
 		return evt
 	}
 
-	d.fullScreen = !d.fullScreen
-	d.SetFullScreen(d.fullScreen)
-	d.Box.SetBorder(!d.fullScreen)
-	if d.fullScreen {
-		d.Box.SetBorderPadding(0, 0, 0, 0)
-	} else {
-		d.Box.SetBorderPadding(0, 0, 1, 1)
-	}
+	d.setFullScreen(!d.fullScreen)
 
 	return nil
+}
+
+func (d *Details) setFullScreen(isFullScreen bool) {
+	d.fullScreen = isFullScreen
+	d.SetFullScreen(isFullScreen)
+	d.SetBorder(!isFullScreen)
+	if isFullScreen {
+		d.SetBorderPadding(0, 0, 0, 0)
+	} else {
+		d.SetBorderPadding(0, 0, 1, 1)
+	}
 }
 
 func (d *Details) prevCmd(evt *tcell.EventKey) *tcell.EventKey {
@@ -251,7 +264,7 @@ func (d *Details) prevCmd(evt *tcell.EventKey) *tcell.EventKey {
 	return nil
 }
 
-func (d *Details) filterCmd(evt *tcell.EventKey) *tcell.EventKey {
+func (d *Details) filterCmd(*tcell.EventKey) *tcell.EventKey {
 	d.model.Filter(d.cmdBuff.GetText())
 	d.cmdBuff.SetActive(false)
 	d.updateTitle()
@@ -268,7 +281,7 @@ func (d *Details) activateCmd(evt *tcell.EventKey) *tcell.EventKey {
 	return nil
 }
 
-func (d *Details) eraseCmd(evt *tcell.EventKey) *tcell.EventKey {
+func (d *Details) eraseCmd(*tcell.EventKey) *tcell.EventKey {
 	if !d.cmdBuff.IsActive() {
 		return nil
 	}
@@ -293,8 +306,8 @@ func (d *Details) resetCmd(evt *tcell.EventKey) *tcell.EventKey {
 	return nil
 }
 
-func (d *Details) saveCmd(evt *tcell.EventKey) *tcell.EventKey {
-	if path, err := saveYAML(d.app.Config.K9s.GetScreenDumpDir(), d.app.Config.K9s.CurrentContextDir(), d.title, d.text.GetText(true)); err != nil {
+func (d *Details) saveCmd(*tcell.EventKey) *tcell.EventKey {
+	if path, err := saveYAML(d.app.Config.K9s.ContextScreenDumpDir(), d.title, d.text.GetText(true)); err != nil {
 		d.app.Flash().Err(err)
 	} else {
 		d.app.Flash().Infof("Log %s saved successfully!", path)
@@ -309,9 +322,12 @@ func (d *Details) updateTitle() {
 	}
 	fmat := fmt.Sprintf(detailsTitleFmt, d.title, d.subject)
 
-	buff := d.cmdBuff.GetText()
+	var (
+		buff   = d.cmdBuff.GetText()
+		styles = d.app.Styles.Frame()
+	)
 	if buff == "" {
-		d.SetTitle(ui.SkinTitle(fmat, d.app.Styles.Frame()))
+		d.SetTitle(ui.SkinTitle(fmat, &styles))
 		return
 	}
 
@@ -319,5 +335,5 @@ func (d *Details) updateTitle() {
 		buff += fmt.Sprintf("[%d:%d]", d.currentRegion+1, d.maxRegions)
 	}
 	fmat += fmt.Sprintf(ui.SearchFmt, buff)
-	d.SetTitle(ui.SkinTitle(fmat, d.app.Styles.Frame()))
+	d.SetTitle(ui.SkinTitle(fmat, &styles))
 }
